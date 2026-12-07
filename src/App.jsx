@@ -49,6 +49,20 @@ export default function App() {
     return ()=>subscription.unsubscribe()
   },[load])
 
+  // Keep administrator withdrawal records current when finance staff review a request.
+  useEffect(()=>{
+    if(!session?.user?.id) return
+    let active=true
+    const syncWithdrawals=async()=>{
+      const {data:rows,error:syncError}=await supabase.from('withdrawal_requests').select('id,user_id,amount,currency,payout_method,status,created_at').order('created_at',{ascending:false}).limit(150)
+      if(active&&!syncError) setData(previous=>({...previous,withdrawals:rows||[]}))
+    }
+    syncWithdrawals()
+    const channel=supabase.channel('admin-withdrawal-status-sync').on('postgres_changes',{event:'*',schema:'public',table:'withdrawal_requests'},syncWithdrawals).subscribe()
+    const timer=window.setInterval(syncWithdrawals,10000)
+    return ()=>{active=false;window.clearInterval(timer);supabase.removeChannel(channel)}
+  },[session?.user?.id])
+
   async function signIn(e) {
     e.preventDefault(); setBusy(true); setError('')
     const {data,error:authError}=await supabase.auth.signInWithPassword({email:email.trim(),password})
