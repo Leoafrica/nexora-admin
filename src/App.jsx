@@ -1,0 +1,101 @@
+import { useCallback, useEffect, useState } from 'react'
+import { configReady, supabase } from './supabase'
+
+const money = (v, c='USD') => { try { return new Intl.NumberFormat('en-US',{style:'currency',currency:c,maximumFractionDigits:2}).format(Number(v||0)) } catch { return `${Number(v||0).toFixed(2)} ${c}` } }
+const stamp = v => v ? new Date(v).toLocaleString() : '—'
+const roles = ['admin','manager','cashier','password_support']
+
+export default function App() {
+  const [session,setSession] = useState(null)
+  const [email,setEmail] = useState('')
+  const [password,setPassword] = useState('')
+  const [page,setPage] = useState('overview')
+  const [busy,setBusy] = useState(false)
+  const [error,setError] = useState('')
+  const [notice,setNotice] = useState('')
+  const [data,setData] = useState({profiles:[],accounts:[],withdrawals:[],orders:[],tickets:[],staff:[],transactions:[],announcements:[]})
+  const [announcement,setAnnouncement] = useState({title:'',body:''})
+
+  const load = useCallback(async user => {
+    setBusy(true); setError('')
+    try {
+      const {data: roleRows,error:roleError} = await supabase.from('user_roles').select('role').eq('user_id',user.id)
+      if(roleError) throw roleError
+      if(!(roleRows||[]).some(x=>x.role==='admin')) {
+        await supabase.auth.signOut()
+        setSession(null)
+        throw new Error('Administrator access is required. This account is not authorised for the admin portal.')
+      }
+      const results = await Promise.all([
+        supabase.from('profiles').select('user_id,full_name,phone,country_code,account_tier,tier3_status,created_at').order('created_at',{ascending:false}).limit(150),
+        supabase.from('customer_accounts').select('user_id,account_reference,account_currency,account_status,created_at').order('created_at',{ascending:false}).limit(150),
+        supabase.from('withdrawal_requests').select('id,user_id,amount,currency,payout_method,status,created_at').order('created_at',{ascending:false}).limit(150),
+        supabase.from('investment_orders').select('id,user_id,amount,currency,order_type,status,customer_note,created_at').order('created_at',{ascending:false}).limit(150),
+        supabase.from('support_tickets').select('id,user_id,subject,status,created_at').order('created_at',{ascending:false}).limit(150),
+        supabase.rpc('admin_list_users'),
+        supabase.from('ledger_transactions').select('id,user_id,transaction_type,amount,currency,status,created_at').order('created_at',{ascending:false}).limit(100),
+        supabase.from('announcements').select('id,title,body,is_published,published_at,created_at').order('created_at',{ascending:false}).limit(50)
+      ])
+      for(const r of results) if(r.error) throw r.error
+      setData({profiles:results[0].data||[],accounts:results[1].data||[],withdrawals:results[2].data||[],orders:results[3].data||[],tickets:results[4].data||[],staff:results[5].data||[],transactions:results[6].data||[],announcements:results[7].data||[]})
+    } catch(e) { setError(e.message||'Unable to load administrator workspace.') }
+    finally { setBusy(false) }
+  },[])
+
+  useEffect(()=>{
+    if(!configReady) return
+    supabase.auth.getSession().then(({data:{session:current}})=>{ setSession(current); if(current?.user) load(current.user) })
+    const {data:{subscription}}=supabase.auth.onAuthStateChange((_event,next)=>{ setSession(next); if(!next) setData({profiles:[],accounts:[],withdrawals:[],orders:[],tickets:[],staff:[],transactions:[],announcements:[]}) })
+    return ()=>subscription.unsubscribe()
+  },[load])
+
+  async function signIn(e) {
+    e.preventDefault(); setBusy(true); setError('')
+    const {data,error:authError}=await supabase.auth.signInWithPassword({email:email.trim(),password})
+    if(authError) { setBusy(false); setError('Sign in failed. Check your email and password.'); return }
+    setSession(data.session); await load(data.user)
+  }
+  async function signOut(){ await supabase.auth.signOut(); setSession(null); setPage('overview') }
+  async function refresh(){ if(session?.user) await load(session.user) }
+  function flash(msg){ setNotice(msg); window.setTimeout(()=>setNotice(''),3500) }
+
+  async function changeRole(userId,role,enabled) {
+    if(!confirm(`${enabled?'Grant':'Remove'} ${role.replaceAll('_',' ')} access for this account?`)) return
+    setBusy(true); setError('')
+    const {error:e}=await supabase.rpc('admin_set_user_role',{p_user_id:userId,p_role:role,p_enabled:enabled})
+    setBusy(false)
+    if(e) setError(e.message); else { flash('Access role updated.'); await refresh() }
+  }
+  async function publishAnnouncement(e) {
+    e.preventDefault()
+    if(!announcement.title.trim()||!announcement.body.trim()) return
+    setBusy(true); setError('')
+    const {error:e2}=await supabase.rpc('admin_publish_announcement',{p_title:announcement.title.trim(),p_body:announcement.body.trim()})
+    setBusy(false)
+    if(e2) setError(e2.message); else { setAnnouncement({title:'',body:''}); flash('Announcement published.'); await refresh() }
+  }
+  async function updateAccount(userId,status) {
+    if(!confirm(`Set this customer account to ${status}?`)) return
+    setBusy(true); const {error:e}=await supabase.rpc('admin_update_account_status',{p_user_id:userId,p_status:status}); setBusy(false)
+    if(e) setError(e.message); else { flash('Account status updated.'); await refresh() }
+  }
+
+  if(!configReady) return <div className="setup"><section><div className="mark">N</div><p className="eyebrow">NEXORA CAPITAL</p><h1>Admin workspace setup</h1><p>Add these two GitHub Actions repository secrets to connect the existing Supabase project.</p><code>VITE_SUPABASE_URL</code><code>VITE_SUPABASE_PUBLISHABLE_KEY</code></section></div>
+  if(!session) return <div className="login"><div className="login-art"><div className="brand"><span className="mark">N</span><span>NEXORA<small>CAPITAL & INVESTMENTS</small></span></div><div><p className="eyebrow">PRIVATE ADMINISTRATOR ACCESS</p><h1>Control with clarity.</h1><p>A dedicated command workspace for Nexora administration.</p></div><small>ADMIN WORKSPACE · RESTRICTED ACCESS</small></div><div className="login-form"><form onSubmit={signIn}><p className="eyebrow">WELCOME BACK</p><h2>Administrator sign in</h2><p className="muted">Use your existing Nexora administrator account.</p><label>Email address<input type="email" autoComplete="username" value={email} onChange={e=>setEmail(e.target.value)} required /></label><label>Password<input type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} required /></label>{error&&<div className="alert error">{error}</div>}<button className="primary" disabled={busy}>{busy?'Checking access…':'Sign in securely'} <span>→</span></button><p className="hint">Only accounts with the administrator role can enter. Staff roles alone are not sufficient.</p></form></div></div>
+
+  const nav=[['overview','Overview','◫'],['customers','Customers','◎'],['staff','Staff access','♙'],['withdrawals','Withdrawals','↗'],['investments','Market requests','◇'],['transactions','Ledger activity','⇄'],['announcements','Announcements','✦']]
+  const profiles=data.profiles
+  const name=id=>profiles.find(p=>p.user_id===id)?.full_name||id?.slice(0,8)||'—'
+  const stat=(label,value,sub)=> <article className="stat"><span>{label}</span><strong>{value}</strong><small>{sub}</small></article>
+  const table=(headers,rows)=> <div className="table-wrap"><table><thead><tr>{headers.map(h=><th key={h}>{h}</th>)}</tr></thead><tbody>{rows.length?rows.map((row,i)=><tr key={i}>{row.map((cell,j)=><td key={j}>{cell}</td>)}</tr>):<tr><td colSpan={headers.length} className="empty">No records available.</td></tr>}</tbody></table></div>
+
+  return <div className="shell"><aside className="sidebar"><div className="brand"><span className="mark">N</span><span>NEXORA<small>ADMINISTRATOR</small></span></div><p className="side-label">ADMINISTRATION</p><nav>{nav.map(([id,label,icon])=><button key={id} className={page===id?'active':''} onClick={()=>setPage(id)}><span>{icon}</span>{label}</button>)}</nav><div className="side-bottom"><span>● Protected admin session</span><button onClick={signOut}>↗ Sign out</button></div></aside><main className="main"><header className="topbar"><div><p className="eyebrow">NEXORA / ADMIN</p><h1>{nav.find(x=>x[0]===page)?.[1]}</h1></div><div className="top-right"><span className="admin-chip">Administrator</span><button className="refresh" onClick={refresh} disabled={busy}>↻</button><span className="avatar">{(session.user.email||'A')[0].toUpperCase()}</span></div></header><section className="content">{error&&<div className="alert error">{error}<button onClick={()=>setError('')}>×</button></div>}{notice&&<div className="alert success">{notice}</div>}{busy&&<div className="loading">Updating secure workspace…</div>}
+  {page==='overview'&&<><div className="welcome"><div><p className="eyebrow">OPERATIONS OVERVIEW</p><h2>Administrator dashboard</h2><p className="muted">A consolidated view of the Nexora customer and operations records.</p></div><span>{new Date().toLocaleDateString(undefined,{weekday:'long',month:'short',day:'numeric'})}</span></div><div className="stats">{stat('Customer profiles',profiles.length,'Latest 150 records')}{stat('Staff accounts',Array.isArray(data.staff)?data.staff.length:0,'Role directory')}{stat('Pending withdrawals',data.withdrawals.filter(x=>['submitted','under_review','approved','processing'].includes(x.status)).length,'Requests awaiting workflow')}{stat('Market requests',data.orders.length,'Latest 150 requests')}</div><div className="grid-panels"><section className="panel"><div className="panel-head"><div><p className="eyebrow">CUSTOMER ACTIVITY</p><h3>Recent customers</h3></div><button className="link-btn" onClick={()=>setPage('customers')}>View directory →</button></div>{table(['Customer','Account status','Joined'],profiles.slice(0,6).map(p=>[<b>{p.full_name||'Unnamed customer'}</b>,data.accounts.find(a=>a.user_id===p.user_id)?.account_status||'Pending',stamp(p.created_at)]))}</section><section className="panel"><div className="panel-head"><div><p className="eyebrow">RECENT RECORDS</p><h3>Ledger activity</h3></div><button className="link-btn" onClick={()=>setPage('transactions')}>View ledger →</button></div>{table(['Type','Amount','Status'],data.transactions.slice(0,6).map(t=>[t.transaction_type,money(t.amount,t.currency),t.status]))}</section></div><p className="disclaimer">Administrative records reflect the internal Nexora system. Ledger entries and request approvals do not by themselves confirm bank settlement, cash receipt or executed investments.</p></>}
+  {page==='customers'&&<section className="panel"><div className="panel-head"><div><p className="eyebrow">CLIENT DIRECTORY</p><h3>Customer accounts</h3><p className="muted">Account status changes are internal controls, not payment processing.</p></div></div>{table(['Customer','User ID','Phone','Tier','Verification','Account status','Joined','Control'],profiles.map(p=>{const a=data.accounts.find(x=>x.user_id===p.user_id);return [p.full_name||'Unnamed',p.user_id,[p.country_code,p.phone].filter(Boolean).join(' ')||'—',p.account_tier||'tier_1',p.tier3_status||'—',a?.account_status||'pending',stamp(p.created_at),<select defaultValue={a?.account_status||'pending'} onChange={e=>updateAccount(p.user_id,e.target.value)}><option value="active">Active</option><option value="restricted">Restricted</option><option value="suspended">Suspended</option><option value="pending">Pending</option></select>] }))}</section>}
+  {page==='staff'&&<section className="panel"><div className="panel-head"><div><p className="eyebrow">ACCESS GOVERNANCE</p><h3>Staff access management</h3><p className="muted">Grant or remove roles for existing accounts. Never grant administrator access to a staff member unless explicitly intended.</p></div></div>{table(['Account','User ID','Role controls'],(Array.isArray(data.staff)?data.staff:[]).map(u=>{const id=u.user_id||u.id;const assigned=Array.isArray(u.roles)?u.roles:Array.isArray(u.user_roles)?u.user_roles.map(x=>x.role):u.role?[u.role]:[];return [u.email||u.full_name||id,id,<div className="role-list">{roles.map(role=><label key={role}><input type="checkbox" checked={assigned.includes(role)} onChange={e=>changeRole(id,role,e.target.checked)}/>{role.replaceAll('_',' ')}</label>)}</div>]}))}</section>}
+  {page==='withdrawals'&&<section className="panel"><div className="panel-head"><div><p className="eyebrow">FINANCE OPERATIONS</p><h3>Withdrawal requests</h3><p className="muted">Review status only. A status update does not send funds.</p></div></div>{table(['Customer','Amount','Method','Status','Submitted'],data.withdrawals.map(w=>[name(w.user_id),money(w.amount,w.currency),w.payout_method,w.status,stamp(w.created_at)]))}</section>}
+  {page==='investments'&&<section className="panel"><div className="panel-head"><div><p className="eyebrow">MARKET OPERATIONS</p><h3>Customer market requests</h3><p className="muted">Internal review queue only. Approval does not execute a trade or create a holding.</p></div></div>{table(['Customer','Amount','Type','Status','Customer note','Submitted'],data.orders.map(o=>[name(o.user_id),money(o.amount,o.currency),o.order_type,o.status,o.customer_note||'—',stamp(o.created_at)]))}</section>}
+  {page==='transactions'&&<section className="panel"><div className="panel-head"><div><p className="eyebrow">ACCOUNTING RECORDS</p><h3>Ledger activity</h3><p className="muted">Internal ledger entries; settlement must be verified separately.</p></div></div>{table(['Customer','Type','Amount','Currency','Status','Date'],data.transactions.map(t=>[name(t.user_id),t.transaction_type,money(t.amount,t.currency),t.currency,t.status,stamp(t.created_at)]))}</section>}
+  {page==='announcements'&&<><section className="panel"><div className="panel-head"><div><p className="eyebrow">COMMUNICATIONS</p><h3>Publish customer announcement</h3><p className="muted">Publishing sends the announcement to the customer website's announcement feed.</p></div></div><form className="announcement-form" onSubmit={publishAnnouncement}><label>Title<input maxLength="120" value={announcement.title} onChange={e=>setAnnouncement({...announcement,title:e.target.value})} required/></label><label>Message<textarea rows="4" maxLength="2000" value={announcement.body} onChange={e=>setAnnouncement({...announcement,body:e.target.value})} required/></label><button className="primary" disabled={busy}>Publish announcement</button></form></section><section className="panel"><h3>Recent announcements</h3>{table(['Title','Message','Status','Created'],data.announcements.map(a=>[a.title,a.body,a.is_published?'Published':'Draft',stamp(a.created_at)]))}</section></>}
+  </section></main></div>
+}
